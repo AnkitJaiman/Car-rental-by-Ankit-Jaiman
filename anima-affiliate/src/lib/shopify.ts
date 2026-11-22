@@ -1,25 +1,36 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 
-const version = () => process.env.SHOPIFY_API_VERSION || '2026-10';
-const domain = () => process.env.SHOPIFY_STORE_DOMAIN;
-const hasClientCreds = () => Boolean(process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET);
-export const shopifyConfigured = () => Boolean(domain() && (process.env.SHOPIFY_ADMIN_TOKEN || hasClientCreds()));
+const env = (k: string) => (process.env[k] || '').trim();
+const version = () => env('SHOPIFY_API_VERSION') || '2026-10';
+const domain = () => env('SHOPIFY_STORE_DOMAIN').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const hasClientCreds = () => Boolean(env('SHOPIFY_CLIENT_ID') && env('SHOPIFY_CLIENT_SECRET'));
+export const shopifyConfigured = () => Boolean(domain() && (env('SHOPIFY_ADMIN_TOKEN') || hasClientCreds()));
 
 // Two ways to connect: a fixed Admin API token (legacy custom app), or a Dev Dashboard app's
 // Client ID + secret, exchanged for a short-lived token (client credentials grant) and cached.
 let cached: { token: string; expires: number } | null = null;
 export async function accessToken(): Promise<string> {
-  if (process.env.SHOPIFY_ADMIN_TOKEN) return process.env.SHOPIFY_ADMIN_TOKEN;
+  if (env('SHOPIFY_ADMIN_TOKEN')) return env('SHOPIFY_ADMIN_TOKEN');
   if (!hasClientCreds()) throw new Error('Shopify is not connected (set SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET).');
   if (cached && cached.expires > Date.now() + 60_000) return cached.token;
   const res = await fetch(`https://${domain()}/admin/oauth/access_token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: process.env.SHOPIFY_CLIENT_ID!, client_secret: process.env.SHOPIFY_CLIENT_SECRET! }),
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: env('SHOPIFY_CLIENT_ID'), client_secret: env('SHOPIFY_CLIENT_SECRET') }),
     cache: 'no-store'
   });
-  const json: any = await res.json().catch(() => ({}));
-  if (!res.ok || !json.access_token) throw new Error(`Shopify sign-in failed (${res.status}). Check that the app is installed on the store and the Client ID/secret are correct.`);
+  const text = await res.text();
+  let json: any = {};
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  if (!res.ok || !json.access_token) {
+    // Shopify's own reason (never contains the secret), plus safe hints for the owner.
+    const reason = String(json.error_description || json.error || json.errors || text || '').replace(/\s+/g, ' ').slice(0, 200);
+    const id = env('SHOPIFY_CLIENT_ID');
+    const hints = [`store ${domain()}`, `Client ID ${id.length} characters`, `secret ${env('SHOPIFY_CLIENT_SECRET').length} characters`];
+    if (id && id === env('SHOPIFY_CLIENT_SECRET')) hints.push('Client ID and secret are the same value');
+    if (env('SHOPIFY_CLIENT_SECRET').startsWith('shpat_')) hints.push('the secret looks like an access token, not the client secret');
+    throw new Error(`Shopify sign-in failed (${res.status}): ${reason || 'no reason given'}. Check: ${hints.join(', ')}.`);
+  }
   cached = { token: json.access_token, expires: Date.now() + (Number(json.expires_in) || 3600) * 1000 };
   return cached.token;
 }
